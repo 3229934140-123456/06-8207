@@ -282,7 +282,286 @@ table.add_row([
 
 ---
 
-## 四、文件结构
+## 四、新增功能详解（增强版）
 
-- [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py) - 核心引擎
-- [demo.py](file:///d:/trae-bz/TraeProjects/8207/demo.py) - 完整演示
+### 7. ANSI 控制码处理
+
+**问题**：终端中使用彩色文本时，ANSI 转义序列（如 `\x1b[31m`红色）会占用字符位置但不占用显示宽度，导致列宽计算错误、边框错位。
+
+**解决方案**：
+
+**核心函数**：`strip_ansi(text)` 和 `get_text_width(text)` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L11-L87)
+
+```python
+ANSI_PATTERN = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+def strip_ansi(text: str) -> str:
+    return ANSI_PATTERN.sub('', text)
+
+def get_text_width(text: str) -> int:
+    clean = strip_ansi(text)
+    return sum(get_char_width(ch) for ch in clean)
+```
+
+**处理流程**：
+
+1. **计算宽度时**：先调用 `strip_ansi()` 剥离所有 ANSI 控制码，再计算显示宽度
+2. **文本换行时**：`wrap_text()` 逐字符处理，遇到 `\x1b` 开头的控制码时，完整保留但不计入宽度
+3. **文本截断时**：`truncate_text()` 同理，保留控制码序列但不计入宽度
+4. **渲染输出时**：控制码完整保留，终端会正确解析颜色/加粗效果
+
+**关键实现细节**：
+
+```
+在 wrap_text 和 truncate_text 中：
+  当遇到字符 ch == '\x1b' 时：
+    向后查找直到找到命令结束字符（A-Z, a-z）
+    将整个序列（如 '\x1b[31;1m'）完整添加到结果中
+    不增加 current_width 计数
+    继续处理后续普通字符
+```
+
+**使用示例**：
+
+```python
+RED = '\x1b[31m'
+BOLD = '\x1b[1m'
+RESET = '\x1b[0m'
+text = RED + BOLD + '错误' + RESET
+print(f"字符数: {len(text)}")      # 15 (含控制码)
+print(f"显示宽度: {get_text_width(text)}")  # 2 (仅'错误')
+```
+
+---
+
+### 8. 全局表格宽度控制与按权重压缩
+
+**问题**：终端宽度有限时，长表格会超出屏幕或自动换行导致错位。
+
+**解决方案**：新增 `max_table_width` 参数和列 `weight` 属性。
+
+**新增属性**：
+
+| 位置 | 属性 | 类型 | 说明 |
+|------|------|------|------|
+| `TextTable` | `max_table_width` | int | 表格最大总宽度（字符数） |
+| `Column` | `weight` | int | 压缩权重，越大越先被压缩 |
+| `Column` | `min_width` | int | 列最小宽度，压缩时不会小于此值 |
+
+**核心方法**：`TextTable._compress_widths(widths)` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L430-L494)
+
+**压缩算法**：
+
+```
+输入: widths（各列自然宽度）
+输出: 压缩后的 widths
+
+1. 计算当前总宽度 = sum(widths) + 边框和 padding
+2. 如果总宽度 <= max_table_width，直接返回
+3. 计算 need_to_reduce = 总宽度 - max_table_width
+4. 按优先级对列排序：
+   priority = weight * 1000 + 列宽
+   按 priority 降序排列（权重高、宽度大的列先压缩）
+5. 多轮压缩直到 need_to_reduce == 0：
+   轮次1：只压缩 overflow=WRAP 且宽度 > min_width 的列
+   轮次2：如果仍需压缩，压缩所有宽度 > min_width 的列
+   轮次3：如果仍需压缩，逐列减 1 直到最小宽度 1
+```
+
+**压缩优先级策略**：
+
+- `weight=0` 的列（如 ID、状态码）**永远不被压缩**
+- `weight` 越大，优先级越高，越先被压缩
+- 相同 `weight` 时，宽度越大的列越先被压缩
+- 只压缩设置了 `overflow=WRAP` 的列（可换行），避免截断重要信息
+
+**使用示例**：
+
+```python
+table = TextTable(
+    columns=[
+        Column(header='工号', weight=0, min_width=4),    # 不压缩
+        Column(header='姓名', weight=0, min_width=4),    # 不压缩
+        Column(header='职位', weight=1, min_width=8),    # 低优先级
+        Column(header='描述', weight=3, min_width=10),   # 高优先级，先压缩
+    ],
+    max_table_width=80  # 最多 80 字符
+)
+```
+
+---
+
+### 9. 增强型合并单元格边框
+
+**问题**：跨列标题的上下边框中间会出现多余的 T 型连接符，看起来不自然。
+
+**之前的问题**：
+```
+┌──────┬──────────┬──────┬──────┐
+│      │   销售数据       │      │  ← 中间有多余的 ─┬─
+├──────┼──────────┼──────┼──────┤
+```
+
+**改进后**：
+```
+┌──────┬─────────────────────┐
+│      │     销售数据        │  ← 中间是连续的 ──
+├──────┼──────┬──────┬──────┤
+```
+
+**核心方法**：
+- `TextTable._get_cell_spans()` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L537-L549)
+- `TextTable._render_hline()` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L551-L592)
+- `TextTable._render_row()` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L594-L693)
+
+**处理逻辑**：
+
+**横线渲染**（`_render_hline`）：
+```
+对每个列间位置 i：
+  获取下一行中，列 i 和列 i+1 的 span 信息
+  如果两列属于同一个 span（跨列单元格）：
+    用横线字符 ─ 连接（不是 T 型）
+  否则：
+    用 T 型连接符
+```
+
+**竖线渲染**（`_render_row`）：
+```
+对每个列间位置：
+  如果当前单元格的 end_col + 1 属于同一个 span：
+    用空格 ' ' 代替竖线
+  否则：
+    用竖线字符 │
+```
+
+**效果对比**：
+
+| 项目 | 之前 | 改进后 |
+|------|------|--------|
+| 跨列上边框 | `┌───┬───┬───┐` | `┌───────────┐` |
+| 跨列内容行 | `│内容│内容│内容│` | `│    内容     │` |
+| 跨列下边框 | `└───┴───┴───┘` | `└───────────┘` |
+
+---
+
+### 10. 窄列宽字符显示修复
+
+**问题**：当列宽 < 2 时，中日韩字符（宽度=2）、Emoji（宽度=2）无法完整显示，可能出现空白或乱码。
+
+**核心函数**：
+- `wrap_text(text, max_width)` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L105-L189)
+- `truncate_text(text, max_width)` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L192-L245)
+
+**特殊处理逻辑**：
+
+当 `max_width < 2` 时：
+```
+wrap_text:
+  对每行文本：
+    如果文本宽度 <= max_width：直接显示
+    否则：
+      如果 max_width >= 1：用省略号 '…' 占位
+      否则：用 max_width 个 '.' 占位
+
+truncate_text:
+  如果 max_width < ellipsis_width（省略号宽度）：
+    如果 max_width >= 1：返回省略号的前 max_width 个字符
+    否则：返回空字符串
+```
+
+**处理示例**：
+
+| 文本 | 宽度 | max_width | wrap 结果 | truncate 结果 |
+|------|------|-----------|-----------|---------------|
+| `'中'` | 2 | 1 | `['…']` | `'…'` |
+| `'日'` | 2 | 1 | `['…']` | `'…'` |
+| `'한'` | 2 | 1 | `['…']` | `'…'` |
+| `'✅'` | 2 | 1 | `['…']` | `'…'` |
+| `'A'` | 1 | 1 | `['A']` | `'A'` |
+| `'AB'` | 2 | 1 | `['…']` | `'…'` |
+| `'你好'` | 4 | 2 | `['你', '好']` | `'…'` |
+| `'你好'` | 4 | 3 | `['你', '好']` | `'你…'` |
+
+**改进效果**：
+- ✅ 不再显示空白单元格
+- ✅ 至少显示一个可理解的占位符
+- ✅ 用户知道该单元格有内容但被折叠了
+- ✅ 表格边框仍然对齐
+
+---
+
+## 五、完整使用示例
+
+### ANSI 颜色表格
+
+```python
+from table_renderer import TextTable, Column, Cell, Align
+
+RED = '\x1b[31m'
+GREEN = '\x1b[32m'
+BOLD = '\x1b[1m'
+RESET = '\x1b[0m'
+
+def c(text, *codes):
+    return ''.join(codes) + text + RESET
+
+table = TextTable(
+    columns=['状态', '服务', 'CPU', '备注'],
+    border_style=BorderStyle.NORMAL
+)
+table.add_row([
+    c('运行中', GREEN, BOLD),
+    c('web-server', '\x1b[36m'),
+    '45%',
+    '正常'
+])
+table.add_row([
+    c('警告', '\x1b[33m', BOLD),
+    c('cache-service', '\x1b[36m'),
+    c('78%', '\x1b[33m'),
+    c('接近上限', '\x1b[33m')
+])
+print(table())
+```
+
+### 全局宽度限制
+
+```python
+table = TextTable(
+    columns=[
+        Column(header='ID', weight=0, min_width=6),
+        Column(header='名称', weight=1, min_width=8),
+        Column(header='描述', weight=3, min_width=10),
+    ],
+    max_table_width=60
+)
+# 自动压缩描述列，保证总宽度不超过 60 字符
+```
+
+### 多级表头
+
+```python
+table = TextTable(
+    columns=['', 'Q1', 'Q2', 'Q3', 'Q4'],
+    header=False
+)
+table.add_row([
+    Cell('', col_span=1),
+    Cell('2024年度销售数据', col_span=4, align=Align.CENTER),
+])
+table.add_row(['产品', '100', '200', '300', '400'])
+table.add_row([
+    Cell('总计', align=Align.CENTER),
+    Cell('1000', align=Align.RIGHT, col_span=4),
+])
+# 跨列区域边框自然，无多余分割线
+```
+
+---
+
+## 六、文件结构
+
+- [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py) - 核心引擎（701行）
+- [demo.py](file:///d:/trae-bz/TraeProjects/8207/demo.py) - 完整演示（16个场景）
+- [explanation.md](file:///d:/trae-bz/TraeProjects/8207/explanation.md) - 技术说明文档
