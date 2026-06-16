@@ -1,8 +1,29 @@
 from table_renderer import (
     TextTable, Column, Cell,
     Align, VAlign, BorderStyle, Overflow,
-    get_char_width, get_text_width, pad_text, wrap_text, truncate_text
+    get_char_width, get_text_width, pad_text, wrap_text, truncate_text, strip_ansi
 )
+
+
+class ANSI:
+    RESET = '\x1b[0m'
+    BOLD = '\x1b[1m'
+    DIM = '\x1b[2m'
+    RED = '\x1b[31m'
+    GREEN = '\x1b[32m'
+    YELLOW = '\x1b[33m'
+    BLUE = '\x1b[34m'
+    MAGENTA = '\x1b[35m'
+    CYAN = '\x1b[36m'
+    WHITE = '\x1b[37m'
+    BG_RED = '\x1b[41m'
+    BG_GREEN = '\x1b[42m'
+    BG_YELLOW = '\x1b[43m'
+    BG_BLUE = '\x1b[44m'
+
+
+def color(text: str, *codes: str) -> str:
+    return ''.join(codes) + text + ANSI.RESET
 
 
 def demo_basic():
@@ -339,9 +360,249 @@ def demo_util_functions():
     print()
 
 
+def demo_ansi_colors():
+    print("=" * 60)
+    print("13. ANSI 颜色与终端控制码支持")
+    print("=" * 60)
+
+    table = TextTable(
+        columns=[
+            Column(header='状态', align=Align.CENTER, max_width=10),
+            Column(header='服务名称', align=Align.LEFT),
+            Column(header='CPU', align=Align.RIGHT, max_width=8),
+            Column(header='内存', align=Align.RIGHT, max_width=8),
+            Column(header='备注', align=Align.LEFT, max_width=20),
+        ],
+        border_style=BorderStyle.NORMAL
+    )
+
+    table.add_row([
+        color('运行中', ANSI.GREEN, ANSI.BOLD),
+        color('web-server', ANSI.CYAN),
+        color('45%', ANSI.YELLOW),
+        color('2.1GB', ANSI.YELLOW),
+        '正常运行中'
+    ])
+    table.add_row([
+        color('警告', ANSI.YELLOW, ANSI.BOLD),
+        color('cache-service', ANSI.CYAN),
+        color('78%', ANSI.RED),
+        color('4.5GB', ANSI.RED),
+        color('接近内存上限', ANSI.YELLOW)
+    ])
+    table.add_row([
+        color('错误', ANSI.RED, ANSI.BOLD),
+        color('db-primary', ANSI.CYAN),
+        color('92%', ANSI.RED, ANSI.BOLD),
+        color('7.8GB', ANSI.RED, ANSI.BOLD),
+        color('需要立即扩容', ANSI.RED, ANSI.BOLD)
+    ])
+    table.add_row([
+        color('已停止', ANSI.DIM),
+        color('batch-worker', ANSI.DIM),
+        color('0%', ANSI.DIM),
+        color('0MB', ANSI.DIM),
+        color('已下线维护', ANSI.DIM)
+    ])
+
+    print(table())
+    print()
+
+    print("验证: 控制码不影响列宽计算")
+    colored_text = color('警告', ANSI.RED, ANSI.BOLD)
+    print(f"  '{colored_text}'")
+    print(f"  原始字符数: {len(colored_text)}")
+    print(f"  剥离控制码后: '{strip_ansi(colored_text)}'")
+    print(f"  显示宽度: {get_text_width(colored_text)} (正确应为 2)")
+    print()
+
+
+def demo_table_width_limit():
+    print("=" * 60)
+    print("14. 全局表格宽度控制 (按权重压缩)")
+    print("=" * 60)
+
+    data = [
+        ['1001', '张三', '高级软件工程师', '负责核心模块开发，系统架构设计，技术方案评审', '研发部', '已入职'],
+        ['1002', '李四', '产品经理', '负责产品需求分析，用户调研，产品规划，项目管理', '产品部', '已入职'],
+        ['1003', '王五', 'UI/UX 设计师', '负责产品界面设计，用户体验优化，视觉规范制定', '设计部', '休假中'],
+    ]
+
+    print("--- 不限宽度 (自然宽度) ---")
+    table1 = TextTable(
+        columns=[
+            Column(header='工号', align=Align.CENTER, weight=0),
+            Column(header='姓名', align=Align.CENTER, weight=0),
+            Column(header='职位', align=Align.LEFT, weight=1),
+            Column(header='职责描述', align=Align.LEFT, weight=3),
+            Column(header='部门', align=Align.LEFT, weight=1),
+            Column(header='状态', align=Align.CENTER, weight=0),
+        ],
+        border_style=BorderStyle.NORMAL
+    )
+    for row in data:
+        table1.add_row(row)
+    output1 = table1()
+    print(output1)
+    first_line = output1.split('\n')[0]
+    print(f"表格宽度: {get_text_width(first_line)} 字符")
+    print()
+
+    for max_w in [80, 60, 50]:
+        print(f"--- 限制最大 {max_w} 列 ---")
+        table2 = TextTable(
+            columns=[
+                Column(header='工号', align=Align.CENTER, weight=0, min_width=4),
+                Column(header='姓名', align=Align.CENTER, weight=0, min_width=4),
+                Column(header='职位', align=Align.LEFT, weight=1, min_width=8),
+                Column(header='职责描述', align=Align.LEFT, weight=3, min_width=10),
+                Column(header='部门', align=Align.LEFT, weight=1, min_width=4),
+                Column(header='状态', align=Align.CENTER, weight=0, min_width=4),
+            ],
+            border_style=BorderStyle.NORMAL,
+            max_table_width=max_w
+        )
+        for row in data:
+            table2.add_row(row)
+        output2 = table2()
+        print(output2)
+        first_line = output2.split('\n')[0]
+        print(f"表格宽度: {get_text_width(first_line)} 字符 (限制: {max_w})")
+        print()
+
+    print("说明: weight 越大的列被压缩的优先级越高")
+    print("      weight=0 的列 (如工号、姓名) 保持原宽不被压缩")
+    print()
+
+
+def demo_improved_span_border():
+    print("=" * 60)
+    print("15. 增强型合并单元格边框 (多级表头)")
+    print("=" * 60)
+
+    table = TextTable(
+        columns=['', 'Q1', 'Q2', 'Q3', 'Q4'],
+        border_style=BorderStyle.NORMAL,
+        header=False
+    )
+
+    table.add_row([
+        Cell(content='', col_span=1),
+        Cell(content='2024年度销售数据 (万元)', col_span=4, align=Align.CENTER),
+    ])
+    table.add_row([
+        Cell(content='产品类别', align=Align.CENTER),
+        Cell(content='线上', align=Align.CENTER),
+        Cell(content='线下', align=Align.CENTER),
+        Cell(content='线上', align=Align.CENTER),
+        Cell(content='线下', align=Align.CENTER),
+    ])
+    table.add_row([
+        Cell(content='', col_span=1),
+        Cell(content='1,200', align=Align.RIGHT),
+        Cell(content='800', align=Align.RIGHT),
+        Cell(content='1,500', align=Align.RIGHT),
+        Cell(content='950', align=Align.RIGHT),
+    ])
+    table.add_row([
+        '电子产品', '1,200', '1,350', '1,500', '1,800'
+    ])
+    table.add_row([
+        '服装鞋帽', '800', '950', '1,100', '1,400'
+    ])
+    table.add_row([
+        Cell(content='总计', align=Align.CENTER),
+        Cell(content='2,000', align=Align.RIGHT),
+        Cell(content='2,300', align=Align.RIGHT),
+        Cell(content='2,600', align=Align.RIGHT),
+        Cell(content='3,200', align=Align.RIGHT),
+    ])
+    table.add_row([
+        Cell(content='年度合计: 10,100 万元', col_span=5, align=Align.RIGHT),
+    ])
+
+    print(table())
+    print("特点: 跨列区域上下边框没有多余的 T 型分割线")
+    print()
+
+
+def demo_narrow_column_fix():
+    print("=" * 60)
+    print("16. 窄列宽字符显示修复")
+    print("=" * 60)
+
+    print("--- max_width = 1 时的显示 ---")
+    table1 = TextTable(
+        columns=[
+            Column(header='状态', max_width=1, align=Align.CENTER),
+            Column(header='说明', align=Align.LEFT),
+        ],
+        border_style=BorderStyle.NORMAL
+    )
+
+    test_cases = [
+        ('✓', '复选框 emoji'),
+        ('✅', '选中 emoji'),
+        ('❌', '错误 emoji'),
+        ('中', '单个汉字'),
+        ('日', '单个日文'),
+        ('한', '单个韩文'),
+        ('A', '单个英文字母'),
+    ]
+
+    for value, desc in test_cases:
+        table1.add_row([value, desc])
+
+    print(table1())
+    print()
+
+    print("--- max_width = 2 时的显示 ---")
+    table2 = TextTable(
+        columns=[
+            Column(header='标识', max_width=2, align=Align.CENTER),
+            Column(header='内容', align=Align.LEFT),
+        ],
+        border_style=BorderStyle.NORMAL
+    )
+
+    test_cases2 = [
+        ('中文', '两个汉字'),
+        ('日本', '两个日文'),
+        ('한국', '两个韩文'),
+        ('AB', '两个字母'),
+        ('🔥🔥', '两个 emoji'),
+        ('你好世界', '四个汉字 (被截断)'),
+    ]
+
+    for value, desc in test_cases2:
+        table2.add_row([value, desc])
+
+    print(table2())
+    print()
+
+    print("--- wrap_text 在 max_width=1 时的处理 ---")
+    narrow_tests = [
+        ('中', 1), ('你好', 1), ('A', 1), ('AB', 1),
+        ('🔥', 1), ('❌✅', 1),
+    ]
+    for text, max_w in narrow_tests:
+        wrapped = wrap_text(text, max_w)
+        truncated = truncate_text(text, max_w)
+        print(f"  '{text}' (宽度 {get_text_width(text)}) -> max_width={max_w}")
+        print(f"    wrap: {wrapped}")
+        print(f"    truncate: '{truncated}'")
+    print()
+
+    print("修复说明:")
+    print("  - 当 max_width < 2 时，使用省略号 '…' 作为占位符")
+    print("  - 确保窄列不会显示空白")
+    print("  - truncate 模式下至少保留一个可见字符 + 省略号")
+    print()
+
+
 def main():
     print("\n" + "#" * 60)
-    print("# 文本表格渲染引擎 - 完整演示")
+    print("# 文本表格渲染引擎 - 完整演示 (增强版)")
     print("#" * 60 + "\n")
 
     demo_basic()
@@ -356,6 +617,10 @@ def main():
     demo_options()
     demo_per_cell_config()
     demo_util_functions()
+    demo_ansi_colors()
+    demo_table_width_limit()
+    demo_improved_span_border()
+    demo_narrow_column_fix()
 
     print("=" * 60)
     print("所有演示完成!")

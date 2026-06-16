@@ -15,7 +15,7 @@
 
 ### 1. 列宽自动计算原理
 
-**核心方法**：`TextTable._compute_column_widths()` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L262-L308
+**核心方法**：`TextTable._compute_column_widths()` [table_renderer.py](file:///d:/trae-bz/TraeProjects/8207/table_renderer.py#L375-L428)
 
 **算法流程**：
 

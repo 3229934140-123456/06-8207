@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
+
+
+ANSI_PATTERN = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_PATTERN.sub('', text)
 
 
 class Align(Enum):
@@ -75,7 +83,8 @@ def get_char_width(ch: str) -> int:
 
 
 def get_text_width(text: str) -> int:
-    return sum(get_char_width(ch) for ch in text)
+    clean = strip_ansi(text)
+    return sum(get_char_width(ch) for ch in clean)
 
 
 def pad_text(text: str, width: int, align: Align = Align.LEFT, fillchar: str = ' ') -> str:
@@ -96,31 +105,87 @@ def pad_text(text: str, width: int, align: Align = Align.LEFT, fillchar: str = '
 def wrap_text(text: str, max_width: int, tabsize: int = 8) -> list[str]:
     if max_width <= 0:
         raise ValueError("max_width must be positive")
+    original_text = text
     text = text.expandtabs(tabsize)
     lines = text.split('\n')
     result = []
+
+    if max_width < 2:
+        ellipsis = '…'
+        ellipsis_width = get_text_width(ellipsis)
+        if max_width >= ellipsis_width:
+            placeholder = ellipsis
+        else:
+            placeholder = '.' * max_width
+        for line in lines:
+            clean_line = strip_ansi(line)
+            if get_text_width(clean_line) <= max_width:
+                result.append(line)
+            else:
+                result.append(placeholder)
+        return result
+
     for line in lines:
         if not line:
             result.append('')
             continue
-        current = ''
+
+        segments = []
+        current_segment = ''
         current_width = 0
-        for ch in line:
-            ch_width = get_char_width(ch)
-            if current_width + ch_width > max_width:
-                if current:
-                    result.append(current)
-                    current = ch
-                    current_width = ch_width
+        i = 0
+        line_len = len(line)
+
+        while i < line_len:
+            if line[i] == '\x1b':
+                j = i
+                while j < line_len and line[j] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz':
+                    j += 1
+                if j < line_len:
+                    current_segment += line[i:j+1]
+                    i = j + 1
                 else:
-                    result.append(' ' * max_width)
-                    current = ''
+                    current_segment += line[i]
+                    i += 1
+                continue
+
+            ch = line[i]
+            ch_width = get_char_width(ch)
+
+            if current_width + ch_width > max_width:
+                if current_segment:
+                    clean_current = strip_ansi(current_segment)
+                    if get_text_width(clean_current) > 0:
+                        segments.append(current_segment)
+                    current_segment = ''
                     current_width = 0
-            else:
-                current += ch
-                current_width += ch_width
-        if current:
-            result.append(current)
+                    continue
+                else:
+                    if max_width >= 2:
+                        segments.append(' ' + '…')
+                    elif max_width >= 1:
+                        segments.append('…')
+                    else:
+                        segments.append('')
+                    current_segment = ''
+                    current_width = 0
+                    i += 1
+                    continue
+
+            current_segment += ch
+            current_width += ch_width
+            i += 1
+
+        if current_segment:
+            clean_current = strip_ansi(current_segment)
+            if get_text_width(clean_current) > 0:
+                segments.append(current_segment)
+
+        if not segments:
+            result.append('')
+        else:
+            result.extend(segments)
+
     return result
 
 
@@ -129,21 +194,54 @@ def truncate_text(text: str, max_width: int, ellipsis: str = '…') -> str:
         raise ValueError("max_width must be positive")
     if '\n' in text:
         text = text.replace('\n', ' ')
-    text_width = get_text_width(text)
+
+    clean_text = strip_ansi(text)
+    text_width = get_text_width(clean_text)
+
     if text_width <= max_width:
         return text
+
     ellipsis_width = get_text_width(ellipsis)
-    if ellipsis_width >= max_width:
-        return ellipsis[:max_width] if max_width >= 1 else ''
+
+    if max_width < ellipsis_width:
+        if max_width >= 1:
+            return ellipsis[:max_width]
+        return ''
+
+    if max_width == ellipsis_width:
+        return ellipsis
+
     target_width = max_width - ellipsis_width
     result = ''
     current_width = 0
-    for ch in text:
+    i = 0
+    text_len = len(text)
+
+    while i < text_len:
+        if text[i] == '\x1b':
+            j = i
+            while j < text_len and text[j] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz':
+                j += 1
+            if j < text_len:
+                result += text[i:j+1]
+                i = j + 1
+            else:
+                result += text[i]
+                i += 1
+            continue
+
+        ch = text[i]
         ch_width = get_char_width(ch)
+
         if current_width + ch_width > target_width:
+            if current_width + 2 > target_width and target_width >= 1:
+                pass
             break
+
         result += ch
         current_width += ch_width
+        i += 1
+
     return result + ellipsis
 
 
@@ -176,6 +274,7 @@ class Column:
     overflow: Overflow = Overflow.WRAP
     max_width: Optional[int] = None
     min_width: int = 0
+    weight: int = 1
 
 
 class TextTable:
@@ -191,6 +290,7 @@ class TextTable:
         default_valign: VAlign = VAlign.TOP,
         default_overflow: Overflow = Overflow.WRAP,
         default_max_width: Optional[int] = None,
+        max_table_width: Optional[int] = None,
     ):
         self._columns: list[Column] = []
         self._rows: list[list[Cell]] = []
@@ -203,6 +303,7 @@ class TextTable:
         self.default_valign = default_valign
         self.default_overflow = default_overflow
         self.default_max_width = default_max_width
+        self.max_table_width = max_table_width
         if columns:
             for col in columns:
                 if isinstance(col, Column):
@@ -248,17 +349,27 @@ class TextTable:
             return ''
         border = BORDERS.get(bs, BORDERS[BorderStyle.NORMAL])
         col_widths = self._compute_column_widths()
-        lines = []
-        lines.append(self._render_hline(col_widths, border, 'top'))
+
+        all_rows = []
         if show_header and any(col.header is not None for col in self._columns):
             header_cells = [Cell(content=col.header if col.header is not None else '') for col in self._columns]
-            lines.extend(self._render_row(header_cells, col_widths, border, is_header=True))
-            lines.append(self._render_hline(col_widths, border, 'header'))
-        for i, row in enumerate(self._rows):
-            lines.extend(self._render_row(row, col_widths, border, is_header=False))
-            if self.row_separator and i < len(self._rows) - 1:
-                lines.append(self._render_hline(col_widths, border, 'middle'))
-        lines.append(self._render_hline(col_widths, border, 'bottom'))
+            all_rows.append(('header', header_cells))
+        for row in self._rows:
+            all_rows.append(('data', row))
+
+        lines = []
+        lines.append(self._render_hline(col_widths, border, 'top', all_rows[0][1] if all_rows else []))
+
+        for i, (row_type, row) in enumerate(all_rows):
+            is_header_row = (row_type == 'header')
+            lines.extend(self._render_row(row, col_widths, border, is_header=is_header_row))
+            if i < len(all_rows) - 1:
+                if row_type == 'header':
+                    lines.append(self._render_hline(col_widths, border, 'header', all_rows[i+1][1]))
+                elif self.row_separator:
+                    lines.append(self._render_hline(col_widths, border, 'middle', all_rows[i+1][1]))
+
+        lines.append(self._render_hline(col_widths, border, 'bottom', all_rows[-1][1] if all_rows else []))
         return '\n'.join(lines)
 
     def _compute_column_widths(self) -> list[int]:
@@ -269,11 +380,13 @@ class TextTable:
             self._columns = [Column() for _ in range(max_cols)]
         num_cols = len(self._columns)
         widths = [0] * num_cols
+
         for i, col in enumerate(self._columns):
             if col.header is not None:
                 widths[i] = max(widths[i], get_text_width(str(col.header)))
             if col.min_width:
                 widths[i] = max(widths[i], col.min_width)
+
         for row in self._rows:
             offset = 0
             while offset < len(row):
@@ -303,11 +416,82 @@ class TextTable:
                             if j < remainder:
                                 widths[start_col + j] += 1
                 offset += cell.col_span
+
         for i, col in enumerate(self._columns):
             if col.max_width is not None and widths[i] > col.max_width:
                 widths[i] = col.max_width
+
+        if self.max_table_width is not None and self.max_table_width > 0:
+            widths = self._compress_widths(widths)
+
         self._col_widths = widths
         return widths
+
+    def _compress_widths(self, widths: list[int]) -> list[int]:
+        num_cols = len(widths)
+        if num_cols == 0:
+            return widths
+
+        borders_and_padding = 2 + (num_cols - 1) * (1 if self.column_separator else 0) + num_cols * 2 * self.padding
+        total_width = sum(widths) + borders_and_padding
+
+        if total_width <= self.max_table_width:
+            return widths
+
+        need_to_reduce = total_width - self.max_table_width
+        min_allowed = [max(1, col.min_width) for col in self._columns]
+
+        compressible = []
+        for i in range(num_cols):
+            col = self._columns[i]
+            can_compress = (widths[i] > min_allowed[i]) and (col.overflow == Overflow.WRAP)
+            priority = col.weight * 1000 + widths[i]
+            compressible.append((priority, i, can_compress))
+
+        compressible.sort(key=lambda x: -x[0])
+
+        new_widths = widths[:]
+        remaining_reduce = need_to_reduce
+
+        while remaining_reduce > 0:
+            reduced_this_round = 0
+            for priority, i, can_compress in compressible:
+                if remaining_reduce <= 0:
+                    break
+                if not can_compress:
+                    continue
+                if new_widths[i] <= min_allowed[i]:
+                    continue
+                reduce_by = min(remaining_reduce, new_widths[i] - min_allowed[i])
+                if reduce_by > 0:
+                    new_widths[i] -= reduce_by
+                    remaining_reduce -= reduce_by
+                    reduced_this_round += reduce_by
+
+            if reduced_this_round == 0:
+                for priority, i, can_compress in compressible:
+                    if remaining_reduce <= 0:
+                        break
+                    if new_widths[i] > min_allowed[i]:
+                        reduce_by = min(remaining_reduce, new_widths[i] - min_allowed[i])
+                        if reduce_by > 0:
+                            new_widths[i] -= reduce_by
+                            remaining_reduce -= reduce_by
+                            reduced_this_round += reduce_by
+
+            if reduced_this_round == 0:
+                for i in range(num_cols):
+                    if remaining_reduce <= 0:
+                        break
+                    if new_widths[i] > 1:
+                        new_widths[i] -= 1
+                        remaining_reduce -= 1
+                        reduced_this_round += 1
+
+            if reduced_this_round == 0:
+                break
+
+        return new_widths
 
     def _get_cell_max_width(self, cell: Cell, col_idx: int) -> Optional[int]:
         if cell.max_width is not None:
@@ -350,30 +534,62 @@ class TextTable:
         else:
             return wrap_text(text, max_width)
 
-    def _render_hline(self, widths: list[int], border: dict, position: str) -> str:
-        parts = []
+    def _get_cell_spans(self, row: list[Cell], num_cols: int) -> dict[int, tuple[int, int]]:
+        span_map = {}
+        offset = 0
+        while offset < len(row):
+            cell = row[offset]
+            start_col = offset
+            end_col = min(offset + cell.col_span - 1, num_cols - 1)
+            for c in range(start_col, end_col + 1):
+                span_map[c] = (start_col, end_col)
+            offset += cell.col_span
+        for c in range(offset, num_cols):
+            span_map[c] = (c, c)
+        return span_map
+
+    def _render_hline(self, widths: list[int], border: dict, position: str, next_row: list[Cell]) -> str:
         if position == 'top':
             left = border['tl']
-            mid = border['tt']
             right = border['tr']
         elif position == 'bottom':
             left = border['bl']
-            mid = border['bt']
             right = border['br']
         elif position == 'header':
             left = border['lt']
-            mid = border['c']
             right = border['rt']
         else:
             left = border['lt']
-            mid = border['c']
             right = border['rt']
+
+        num_cols = len(widths)
+        span_map = self._get_cell_spans(next_row, num_cols) if next_row else {}
+
+        parts = []
         for i, w in enumerate(widths):
             parts.append(border['h'] * (w + 2 * self.padding))
-        if self.column_separator:
-            return left + mid.join(parts) + right
-        else:
+
+        if not self.column_separator:
             return left + ''.join(parts) + right
+
+        result = left
+        for i, part in enumerate(parts):
+            result += part
+            if i < len(parts) - 1:
+                start_col, end_col = span_map.get(i, (i, i))
+                next_start, next_end = span_map.get(i + 1, (i + 1, i + 1))
+
+                if next_start == start_col or (end_col >= i + 1):
+                    result += border['h']
+                else:
+                    if position == 'top':
+                        result += border['tt']
+                    elif position == 'bottom':
+                        result += border['bt']
+                    else:
+                        result += border['c']
+
+        return result + right
 
     def _render_row(
         self,
@@ -456,6 +672,22 @@ class TextTable:
                 padded = ' ' * self.padding + padded + ' ' * self.padding
                 parts.append(padded)
                 c = end_col + 1
-            v = border['v'] if self.column_separator else ''
-            result_lines.append(border['v'] + v.join(parts) + border['v'])
+
+            result_line = border['v']
+            col_idx = 0
+            for i, part in enumerate(parts):
+                result_line += part
+                if i < len(parts) - 1:
+                    start_c, end_c = cell_span_map.get(col_idx, (col_idx, col_idx))
+                    col_idx = end_c + 1
+                    if self.column_separator and col_idx < num_cols:
+                        next_start, next_end = cell_span_map.get(col_idx, (col_idx, col_idx))
+                        if next_start == start_c:
+                            result_line += ' '
+                        else:
+                            result_line += border['v']
+                    else:
+                        result_line += ' '
+            result_line += border['v']
+            result_lines.append(result_line)
         return result_lines
