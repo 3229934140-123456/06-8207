@@ -44,6 +44,31 @@ def get_terminal_width(default: int = 80) -> int:
     return default
 
 
+def get_terminal_height(default: int = 24) -> int:
+    try:
+        if sys.platform == 'win32':
+            csbi = struct.pack('hhhhH', 0, 0, 0, 0, 0)
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)
+            res = kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(ctypes.c_buffer(csbi)))
+            if res:
+                data = ctypes.c_buffer(csbi).raw
+                vals = struct.unpack('hhhhHhhhhhh', data)
+                return vals[6] - vals[4] + 1
+        else:
+            import fcntl
+            import termios
+            buf = fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0))
+            return struct.unpack('HHHH', buf)[0]
+    except Exception:
+        pass
+    rows = os.environ.get('LINES')
+    if rows and rows.isdigit():
+        return int(rows)
+    return default
+
+
 class Align(Enum):
     LEFT = 'left'
     CENTER = 'center'
@@ -130,24 +155,6 @@ def get_text_width(text: str) -> int:
     return sum(get_char_width(ch) for ch in clean)
 
 
-def _collect_ansi_prefixes(text: str) -> list[str]:
-    prefixes = []
-    i = 0
-    while i < len(text):
-        if text[i] == '\x1b':
-            j = i + 1
-            while j < len(text) and text[j] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz':
-                j += 1
-            if j < len(text):
-                prefixes.append(text[i:j+1])
-                i = j + 1
-            else:
-                i += 1
-        else:
-            break
-    return prefixes
-
-
 def _extract_last_colors(text: str) -> list[str]:
     colors = []
     i = 0
@@ -181,6 +188,29 @@ def pad_text(text: str, width: int, align: Align = Align.LEFT, fillchar: str = '
         left = pad // 2
         right = pad - left
         return fillchar * left + text + fillchar * right
+
+
+def _pad_cell_content(content: str, width: int, align: Align) -> str:
+    clean = strip_ansi(content)
+    cw = get_text_width(clean)
+    if cw >= width:
+        return content
+    pad = width - cw
+    if pad <= 0:
+        return content
+    active_colors = _extract_last_colors(content)
+    color_prefix = ''.join(s for s in active_colors if s != '\x1b[0m')
+    if not color_prefix:
+        return pad_text(content, width, align)
+    reset = '\x1b[0m'
+    if align == Align.LEFT:
+        return content + reset + ' ' * pad
+    elif align == Align.RIGHT:
+        return ' ' * pad + color_prefix + clean + reset
+    else:
+        lp = pad // 2
+        rp = pad - lp
+        return ' ' * lp + color_prefix + clean + reset + ' ' * rp
 
 
 def wrap_text(text: str, max_width: int, tabsize: int = 8) -> list[str]:
@@ -225,7 +255,7 @@ def wrap_text(text: str, max_width: int, tabsize: int = 8) -> list[str]:
             cw = get_char_width(ch)
             if cur_w + cw > max_width:
                 if cur and get_text_width(strip_ansi(cur)) > 0:
-                    segs.append(cur)
+                    segs.append(cur + '\x1b[0m')
                     cur = ''
                     cur_w = 0
                     continue
@@ -239,7 +269,7 @@ def wrap_text(text: str, max_width: int, tabsize: int = 8) -> list[str]:
             cur_w += cw
             i += 1
         if cur and get_text_width(strip_ansi(cur)) > 0:
-            segs.append(cur)
+            segs.append(cur + '\x1b[0m')
         result.extend(segs if segs else [''])
     return result
 
@@ -281,12 +311,7 @@ def truncate_text(text: str, max_width: int, ellipsis: str = '\u2026') -> str:
         result += ch
         cw += chw
         i += 1
-    result += ellipsis
-    trailing = _extract_last_colors(text[:i])
-    for seq in trailing:
-        if seq == '\x1b[0m':
-            continue
-        result += seq
+    result += '\x1b[0m' + ellipsis
     return result
 
 
@@ -352,6 +377,34 @@ BUILTIN_THEMES = {
         border_style='\x1b[90m',
     ),
 }
+
+
+@dataclass
+class RowLayout:
+    row_type: str
+    height: int
+    has_wrap: bool
+    has_truncate: bool
+
+
+@dataclass
+class LayoutPreview:
+    column_widths: list[int]
+    row_layouts: list[RowLayout]
+    total_width: int
+    total_height: int
+    has_wrap: bool
+    has_truncate: bool
+
+    @property
+    def fits_terminal(self) -> bool:
+        return self.total_width <= get_terminal_width()
+
+    def fits_width(self, max_width: int) -> bool:
+        return self.total_width <= max_width
+
+    def fits_height(self, max_height: int) -> bool:
+        return self.total_height <= max_height
 
 
 class TextTable:
@@ -440,11 +493,154 @@ class TextTable:
         return self.render(*args, **kwargs)
 
     def render_plain(self) -> str:
-        old_plain = self.plain
+        old = self.plain
         self.plain = True
         result = self.render()
-        self.plain = old_plain
+        self.plain = old
         return result
+
+    def compute_layout(self) -> LayoutPreview:
+        col_widths = self._compute_column_widths()
+        nc = len(col_widths)
+        bnp = 2 + (nc - 1) * (1 if self.column_separator else 0) + nc * 2 * self.padding
+        total_width = sum(col_widths) + bnp
+
+        all_rows = self._build_all_rows(True)
+        row_layouts: list[RowLayout] = []
+        total_height = 1
+        has_wrap = False
+        has_truncate = False
+
+        for rt_name, row in all_rows:
+            rh, hw, ht = self._compute_row_metrics(row, col_widths, rt_name == 'header')
+            row_layouts.append(RowLayout(row_type=rt_name, height=rh, has_wrap=hw, has_truncate=ht))
+            if hw:
+                has_wrap = True
+            if ht:
+                has_truncate = True
+            total_height += rh
+            if self._needs_separator_after(all_rows, all_rows.index((rt_name, row)), len(all_rows)):
+                total_height += 1
+        total_height += 1
+
+        self._col_widths = col_widths
+        return LayoutPreview(
+            column_widths=col_widths,
+            row_layouts=row_layouts,
+            total_width=total_width,
+            total_height=total_height,
+            has_wrap=has_wrap,
+            has_truncate=has_truncate,
+        )
+
+    def render_paginated(
+        self,
+        page_height: Optional[int] = None,
+        auto_height: bool = False,
+        show_page_number: bool = True,
+    ) -> list[str]:
+        if auto_height and page_height is None:
+            page_height = get_terminal_height()
+        if page_height is None:
+            page_height = 24
+        if page_height < 5:
+            page_height = 5
+
+        col_widths = self._compute_column_widths()
+        bs = self.border_style
+        border = BORDERS.get(bs, BORDERS[BorderStyle.NORMAL])
+        all_rows = self._build_all_rows(True)
+        if not all_rows:
+            return []
+
+        header_rows: list[tuple[str, list[Cell]]] = []
+        for rt_name, row in all_rows:
+            if rt_name == 'header':
+                header_rows.append((rt_name, row))
+            else:
+                break
+
+        header_line_count = 0
+        for rt_name, row in header_rows:
+            header_line_count += self._compute_row_metrics(row, col_widths, True)[0]
+        header_line_count += len(header_rows)
+
+        header_block: list[str] = []
+        if header_rows:
+            header_block.append(self._render_hline(col_widths, border, 'top', header_rows[0][1], all_rows))
+            for i, (rt_name, row) in enumerate(header_rows):
+                header_block.extend(self._render_row(row, col_widths, border, is_header=True, row_type_name=rt_name))
+                if i < len(header_rows) - 1:
+                    next_row = header_rows[i + 1][1]
+                    header_block.append(self._render_hline(col_widths, border, 'header', next_row, all_rows))
+
+        data_rows = all_rows[len(header_rows):]
+        chunks: list[list[tuple[str, list[Cell]]]] = []
+        current_chunk: list[tuple[str, list[Cell]]] = []
+        current_lines = 0
+        available = page_height - header_line_count - 2
+
+        for idx, (rt_name, row) in enumerate(data_rows):
+            rh = self._compute_row_metrics(row, col_widths, False)[0]
+            sep = 1 if self._needs_data_separator(data_rows, idx, len(data_rows)) else 0
+            needed = rh + sep
+
+            is_sticky = rt_name in ('group', 'summary')
+            if is_sticky and current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_lines = 0
+
+            if current_lines + needed > available and current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_lines = 0
+
+            current_chunk.append((rt_name, row))
+            current_lines += needed
+
+            if is_sticky and idx < len(data_rows) - 1:
+                next_rt = data_rows[idx + 1][0]
+                if next_rt == 'data':
+                    next_rh = self._compute_row_metrics(data_rows[idx + 1][1], col_widths, False)[0]
+                    next_sep = 1
+                    if current_lines + next_rh + next_sep > available:
+                        chunks.append(current_chunk)
+                        current_chunk = []
+                        current_lines = 0
+
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        pages: list[str] = []
+        total_pages = len(chunks)
+        for page_idx, chunk in enumerate(chunks):
+            page_lines: list[str] = []
+            if header_block:
+                page_lines.extend(header_block)
+                page_lines.append(self._render_hline(col_widths, border, 'header', chunk[0][1] if chunk else [], all_rows))
+            else:
+                page_lines.append(self._render_hline(col_widths, border, 'top', chunk[0][1] if chunk else [], all_rows))
+
+            for i, (rt_name, row) in enumerate(chunk):
+                page_lines.extend(self._render_row(row, col_widths, border, is_header=False, row_type_name=rt_name))
+                if i < len(chunk) - 1:
+                    next_row = chunk[i + 1][1]
+                    if rt_name == 'group' or rt_name == 'summary':
+                        page_lines.append(self._render_hline(col_widths, border, 'middle', next_row, all_rows))
+                    elif self.row_separator:
+                        page_lines.append(self._render_hline(col_widths, border, 'middle', next_row, all_rows))
+
+            page_lines.append(self._render_hline(col_widths, border, 'bottom', chunk[-1][1] if chunk else [], all_rows))
+
+            if show_page_number and total_pages > 1:
+                pn = f"第 {page_idx + 1}/{total_pages} 页"
+                pn_pad = max(0, (col_widths and sum(col_widths) + 2 + (len(col_widths) - 1) * (1 if self.column_separator else 0) + len(col_widths) * 2 * self.padding) - get_text_width(pn)) // 2
+                page_lines.append(' ' * pn_pad + pn)
+
+            pages.append('\n'.join(page_lines))
+
+        return pages
 
     def render(self, border_style: Optional[BorderStyle] = None, header: Optional[bool] = None) -> str:
         bs = border_style or self.border_style
@@ -454,21 +650,18 @@ class TextTable:
         border = BORDERS.get(bs, BORDERS[BorderStyle.NORMAL])
         col_widths = self._compute_column_widths()
 
-        all_rows: list[tuple[str, list[Cell]]] = []
-        if show_header and any(col.header is not None for col in self._columns):
-            header_cells = [Cell(content=col.header if col.header is not None else '', style=col.style) for col in self._columns]
-            all_rows.append(('header', header_cells))
-        for rt, cells in self._rows:
-            all_rows.append((rt.value, cells))
+        all_rows = self._build_all_rows(show_header)
+        if not all_rows:
+            return ''
 
         lines: list[str] = []
-        lines.append(self._render_hline(col_widths, border, 'top', all_rows[0][1] if all_rows else [], all_rows))
+        lines.append(self._render_hline(col_widths, border, 'top', all_rows[0][1], all_rows))
 
         for i, (rt_name, row) in enumerate(all_rows):
             is_header = (rt_name == 'header')
             lines.extend(self._render_row(row, col_widths, border, is_header=is_header, row_type_name=rt_name))
             if i < len(all_rows) - 1:
-                next_row = all_rows[i+1][1]
+                next_row = all_rows[i + 1][1]
                 if rt_name == 'header':
                     lines.append(self._render_hline(col_widths, border, 'header', next_row, all_rows))
                 elif rt_name == 'group' or rt_name == 'summary':
@@ -476,8 +669,79 @@ class TextTable:
                 elif self.row_separator:
                     lines.append(self._render_hline(col_widths, border, 'middle', next_row, all_rows))
 
-        lines.append(self._render_hline(col_widths, border, 'bottom', all_rows[-1][1] if all_rows else [], all_rows))
+        lines.append(self._render_hline(col_widths, border, 'bottom', all_rows[-1][1], all_rows))
         return '\n'.join(lines)
+
+    def _build_all_rows(self, show_header: bool) -> list[tuple[str, list[Cell]]]:
+        all_rows: list[tuple[str, list[Cell]]] = []
+        if show_header and any(col.header is not None for col in self._columns):
+            header_cells = [Cell(content=col.header if col.header is not None else '', style=col.style) for col in self._columns]
+            all_rows.append(('header', header_cells))
+        for rt, cells in self._rows:
+            all_rows.append((rt.value, cells))
+        return all_rows
+
+    def _needs_separator_after(self, all_rows: list, idx: int, total: int) -> bool:
+        if idx >= total - 1:
+            return False
+        rt_name = all_rows[idx][0]
+        if rt_name == 'header':
+            return True
+        if rt_name in ('group', 'summary'):
+            return True
+        return self.row_separator
+
+    def _needs_data_separator(self, data_rows: list, idx: int, total: int) -> bool:
+        if idx >= total - 1:
+            return False
+        rt_name = data_rows[idx][0]
+        if rt_name in ('group', 'summary'):
+            return True
+        return self.row_separator
+
+    def _compute_row_metrics(self, row: list[Cell], col_widths: list[int], is_header: bool) -> tuple[int, bool, bool]:
+        num_cols = len(col_widths)
+        max_h = 1
+        has_wrap = False
+        has_truncate = False
+        cell_idx = 0
+        col_pos = 0
+        while cell_idx < len(row):
+            cell = row[cell_idx]
+            sc = col_pos
+            ec = min(col_pos + cell.col_span - 1, num_cols - 1)
+            span = ec - sc + 1
+            tw = col_widths[sc] if span == 1 else sum(col_widths[sc:ec + 1]) + (span - 1) * (1 + 2 * self.padding)
+            cm = self._get_cell_max_width(cell, sc)
+            if span > 1 and cm is None:
+                cm = tw
+            text = cell.text
+            if self.plain:
+                text = strip_ansi(text)
+            overflow = self._get_cell_overflow(cell, sc)
+            if cm is not None:
+                if overflow == Overflow.TRUNCATE:
+                    has_truncate = has_truncate or get_text_width(text) > cm
+                    max_h = max(max_h, 1)
+                else:
+                    lines = wrap_text(text, cm)
+                    if len(lines) > 1:
+                        has_wrap = True
+                    max_h = max(max_h, len(lines))
+            else:
+                lines = text.split('\n')
+                if overflow == Overflow.TRUNCATE:
+                    has_truncate = has_truncate or len(lines) > 1
+                    max_h = max(max_h, 1)
+                else:
+                    if len(lines) > 1:
+                        has_wrap = True
+                    max_h = max(max_h, len(lines))
+            cell_idx += 1
+            col_pos += cell.col_span
+        for c in range(col_pos, num_cols):
+            max_h = max(max_h, 1)
+        return max_h, has_wrap, has_truncate
 
     def _apply_style(self, text: str, style: Optional[str]) -> str:
         if self.plain or not style:
@@ -510,34 +774,42 @@ class TextTable:
             if col.min_width:
                 widths[i] = max(widths[i], col.min_width)
 
-        for _, row in self._rows:
-            offset = 0
-            while offset < len(row):
-                cell = row[offset]
-                start_col = offset
-                end_col = min(offset + cell.col_span - 1, num_cols - 1)
-                span = end_col - start_col + 1
+        all_row_sources: list[list[Cell]] = []
+        if any(col.header is not None for col in self._columns):
+            all_row_sources.append([Cell(content=col.header if col.header is not None else '') for col in self._columns])
+        for _, cells in self._rows:
+            all_row_sources.append(cells)
+
+        for row in all_row_sources:
+            cell_idx = 0
+            col_pos = 0
+            while cell_idx < len(row):
+                cell = row[cell_idx]
+                sc = col_pos
+                ec = min(col_pos + cell.col_span - 1, num_cols - 1)
+                span = ec - sc + 1
                 if span == 1:
-                    cell_max = self._get_cell_max_width(cell, start_col)
-                    lines = self._get_cell_lines(cell, cell_max, start_col)
+                    cell_max = self._get_cell_max_width(cell, sc)
+                    lines = self._get_cell_lines(cell, cell_max, sc)
                     for line in lines:
                         lw = get_text_width(line)
-                        if lw > widths[start_col]:
-                            widths[start_col] = lw
+                        if lw > widths[sc]:
+                            widths[sc] = lw
                 else:
-                    ew = sum(widths[start_col:end_col + 1]) + (span - 1) * (1 + 2 * self.padding)
-                    cell_max = self._get_cell_max_width(cell, start_col)
-                    lines = self._get_cell_lines(cell, cell_max, start_col)
+                    ew = sum(widths[sc:ec + 1]) + (span - 1) * (1 + 2 * self.padding)
+                    cell_max = self._get_cell_max_width(cell, sc)
+                    lines = self._get_cell_lines(cell, cell_max, sc)
                     max_lw = max((get_text_width(line) for line in lines), default=0)
                     if max_lw > ew:
                         extra = max_lw - ew
                         per = extra // span
                         rem = extra % span
                         for j in range(span):
-                            widths[start_col + j] += per
+                            widths[sc + j] += per
                             if j < rem:
-                                widths[start_col + j] += 1
-                offset += cell.col_span
+                                widths[sc + j] += 1
+                cell_idx += 1
+                col_pos += cell.col_span
 
         for i, col in enumerate(self._columns):
             if col.max_width is not None and widths[i] > col.max_width:
@@ -647,15 +919,17 @@ class TextTable:
 
     def _get_cell_spans(self, row: list[Cell], num_cols: int) -> dict[int, tuple[int, int]]:
         sm = {}
-        offset = 0
-        while offset < len(row):
-            cell = row[offset]
-            sc = offset
-            ec = min(offset + cell.col_span - 1, num_cols - 1)
+        cell_idx = 0
+        col_pos = 0
+        while cell_idx < len(row):
+            cell = row[cell_idx]
+            sc = col_pos
+            ec = min(col_pos + cell.col_span - 1, num_cols - 1)
             for c in range(sc, ec + 1):
                 sm[c] = (sc, ec)
-            offset += cell.col_span
-        for c in range(offset, num_cols):
+            cell_idx += 1
+            col_pos += cell.col_span
+        for c in range(col_pos, num_cols):
             sm[c] = (c, c)
         return sm
 
@@ -685,7 +959,7 @@ class TextTable:
         parts = [border['h'] * (w + 2 * self.padding) for w in widths]
         if not self.column_separator:
             line = left + ''.join(parts) + right
-            return self._apply_border_style(line) if self.plain is False and self.theme.border_style else line
+            return self._apply_border_style(line) if not self.plain and self.theme.border_style else line
         result = left
         for i, part in enumerate(parts):
             result += part
@@ -715,16 +989,14 @@ class TextTable:
         cvm: dict = {}
         csm: dict = {}
         cym: dict = {}
-        offset = 0
-        while offset < len(row):
-            cell = row[offset]
-            sc = offset
-            ec = min(offset + cell.col_span - 1, num_cols - 1)
+        cell_idx = 0
+        col_pos = 0
+        while cell_idx < len(row):
+            cell = row[cell_idx]
+            sc = col_pos
+            ec = min(col_pos + cell.col_span - 1, num_cols - 1)
             span = ec - sc + 1
-            if span == 1:
-                tw = col_widths[sc]
-            else:
-                tw = sum(col_widths[sc:ec + 1]) + (span - 1) * (1 + 2 * self.padding)
+            tw = col_widths[sc] if span == 1 else sum(col_widths[sc:ec + 1]) + (span - 1) * (1 + 2 * self.padding)
             cm = self._get_cell_max_width(cell, sc)
             if span > 1 and cm is None:
                 cm = tw
@@ -739,8 +1011,9 @@ class TextTable:
                 cvm[c] = valign
                 csm[c] = (sc, ec)
                 cym[c] = style
-            offset += cell.col_span
-        for c in range(offset, num_cols):
+            cell_idx += 1
+            col_pos += cell.col_span
+        for c in range(col_pos, num_cols):
             clm[c] = ['']
             chm[c] = 1
             cam[c] = Align.CENTER if is_header else self.default_align
@@ -771,7 +1044,7 @@ class TextTable:
                 content = lines[idx] if 0 <= idx < nl else ''
                 span = ec - sc + 1
                 tw = col_widths[sc] if span == 1 else sum(col_widths[sc:ec + 1]) + (span - 1) * (1 + 2 * self.padding)
-                padded = pad_text(content, tw, align)
+                padded = _pad_cell_content(content, tw, align)
                 padded = ' ' * self.padding + padded + ' ' * self.padding
                 style = cym.get(c)
                 if style:
